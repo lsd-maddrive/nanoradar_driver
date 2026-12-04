@@ -1,0 +1,25 @@
+nanoradar_driver:
+  ros__parameters:
+    can_interface: "can0"
+    can_fd: true
+    frame_id: "radar_link"
+    radar_mode: "object"
+
+    publish_pointcloud: true
+    publish_radar_scan: false
+    publish_tracks: true
+    publish_markers: true
+
+    min_range: 0.0
+    max_range: 40.0
+    min_height: -2.0
+    max_height: 2.0
+
+    connection_timeout: 1.0
+    diagnostics_frequency: 1.0
+    pair_timeout: 0.020
+    reconnect_interval: 1.0
+
+    log_raw_can: false
+    raw_can_path: "sr75.log"
+    debug: false

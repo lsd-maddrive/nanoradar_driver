@@ -1,0 +1,7 @@
+nanoradar_sr73f_driver:
+  ros__parameters:
+    radar_model: "sr73f"
+    can_interface: "can0"
+    can_fd: false
+    frame_id: "radar_link"
+    raw_can_path: "sr73f.log"

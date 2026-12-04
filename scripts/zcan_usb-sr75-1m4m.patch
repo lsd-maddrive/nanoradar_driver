@@ -1,0 +1,250 @@
+diff --git a/zcan_usb.c b/zcan_usb.c
+index 27663f2..9de7223 100644
+--- a/zcan_usb.c
++++ b/zcan_usb.c
+@@ -37,11 +37,9 @@
+  *    with no correlation to the configured rate) and 64-byte CANFD frames
+  *    still transmitted/received correctly end-to-end on real hardware, so
+  *    it is set to 0 here, matching the classic path.
+- *  - CONSEQUENCE / KNOWN LIMITATION: no evidence of a genuine faster data
+- *    phase (BRS) was found or tested - the capture only exercises CAN FD
+- *    at the *same* bitrate as arbitration. do_set_data_bittiming() below
+- *    therefore requires the data bitrate to equal the nominal bitrate.
+- *    Real bit-rate-switched operation is unverified.
++ *  - The experimental SR75 path accepts 1 Mbit/s nominal and 4 Mbit/s
++ *    data in listen-only mode. It uses both timing words from the SDK and
++ *    leaves the classic and equal-rate initialization path intact.
+  *  - RX record framing (21 vs 76 bytes) is distinguished by the upper
+  *    nibble of byte[6] (0x00 = classic, non-zero = CANFD carrying the DLC
+  *    code) - confirmed consistently across all 10 captured RX frames, but
+@@ -112,10 +110,11 @@
+ #include <linux/can/length.h>
+ #include <linux/timekeeping.h>
+ #include <linux/workqueue.h>
++#include <linux/unaligned.h>
+ #include <crypto/skcipher.h>
+ #include <linux/scatterlist.h>
+ 
+-#define DRIVER_VERSION	"0.10.0"
++#define DRIVER_VERSION	"0.10.0-sr75-rx1"
+ #define DRIVER_NAME	"zcan_usb"
+ 
+ #define ZCAN_VENDOR_ID		0x04d8
+@@ -702,6 +701,18 @@ static u16 zcan_baud_code(u32 bitrate)
+ 	return 0x0fff; /* default 500k */
+ }
+ 
++static bool zcan_split_fd(const struct zcan_channel *ch)
++{
++	return (ch->can.ctrlmode & CAN_CTRLMODE_FD) &&
++	       ch->can.bittiming.bitrate != ch->can.fd.data_bittiming.bitrate;
++}
++
++static bool zcan_sr75_bitrates(const struct zcan_channel *ch)
++{
++	return ch->can.bittiming.bitrate == 1000000 &&
++	       ch->can.fd.data_bittiming.bitrate == 4000000;
++}
++
+ /*
+  * CMD_INIT_CAN (0x8002) - Configure CAN channel timing and mode.
+  *
+@@ -742,10 +753,14 @@ static int zcan_init_channel(struct zcan_priv *priv, int ch)
+ 
+ 	int ret;
+ 
+-	data[18] = (dbit >> 24) & 0xff;
+-	data[19] = (dbit >> 16) & 0xff;
+-	data[20] = (dbit >>  8) & 0xff;
+-	data[21] =  dbit        & 0xff;
++	put_unaligned_be32(dbit, data + 18);
++	if (zcan_split_fd(zch)) {
++		/* ZCAN_InitCAN: mode, filter, nominal timing, data timing. */
++		data[4] = 1;
++		data[5] = 1;
++		data[9] = 0;
++		put_unaligned_be32(0x00010a02, data + 22);
++	}
+ 
+ 	ret = zcan_cmd(priv, CMD_INIT_CAN, data, sizeof(data),
+ 			resp, &resp_len);
+@@ -792,6 +807,23 @@ static int zcan_start_channel(struct zcan_priv *priv, int ch)
+ 	return ret;
+ }
+ 
++/* Program both phases via INIT_CAN. Legacy SET_BAUD can replace them. */
++static int zcan_start_sr75_rx(struct zcan_priv *priv, int ch)
++{
++	int pass, ret;
++
++	/* Preserve the upstream two-pass initialization for RX ID and DLC. */
++	for (pass = 0; pass < 2; pass++) {
++		ret = zcan_init_channel(priv, ch);
++		if (ret)
++			return ret;
++		ret = zcan_start_channel(priv, ch);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
+ /*
+  * CMD_RESET_CAN (0x8008) - Stop / reset a CAN channel.
+  *
+@@ -904,11 +936,15 @@ static void zcan_status_poll(struct work_struct *work)
+ 			mutex_lock(&priv->cmd_lock);
+ 			zcan_reset_channel(priv, i);
+ 			priv->ch_started[i] = false;
+-			ret = zcan_init_channel(priv, i);
+-			if (!ret)
+-				ret = zcan_set_baud(priv, i, bitrate);
+-			if (!ret)
+-				ret = zcan_start_channel(priv, i);
++			if (zcan_split_fd(ch)) {
++				ret = zcan_start_sr75_rx(priv, i);
++			} else {
++				ret = zcan_init_channel(priv, i);
++				if (!ret)
++					ret = zcan_set_baud(priv, i, bitrate);
++				if (!ret)
++					ret = zcan_start_channel(priv, i);
++			}
+ 			if (!ret)
+ 				priv->ch_started[i] = true;
+ 			mutex_unlock(&priv->cmd_lock);
+@@ -1265,6 +1301,12 @@ static netdev_tx_t zcan_netdev_xmit(struct sk_buff *skb,
+ 	int pkt_len, payload_len;
+ 	unsigned int ep_out;
+ 
++	if (ch->can.ctrlmode & CAN_CTRLMODE_LISTENONLY) {
++		netdev->stats.tx_dropped++;
++		kfree_skb(skb);
++		return NETDEV_TX_OK;
++	}
++
+ 	if (can_dev_dropped_skb(netdev, skb))
+ 		return NETDEV_TX_OK;
+ 
+@@ -1365,15 +1407,50 @@ static int zcan_netdev_open(struct net_device *netdev)
+ 	struct zcan_channel *ch = netdev_priv(netdev);
+ 	struct zcan_priv *priv = ch->priv;
+ 	int other = 1 - ch->channel_idx;
++	struct zcan_channel *sibling = netdev_priv(priv->netdevs[other]);
++	bool split = zcan_split_fd(ch);
++	bool listen = ch->can.ctrlmode & CAN_CTRLMODE_LISTENONLY;
+ 	u32 baud = ch->can.bittiming.bitrate ?: 500000;
+ 	int ret;
+ 
++	if (split != listen ||
++	    (split && ((ch->can.ctrlmode & CAN_CTRLMODE_LOOPBACK) ||
++		       !zcan_sr75_bitrates(ch)))) {
++		netdev_err(netdev, "experimental listen-only mode requires FD 1000000/4000000\n");
++		return -EOPNOTSUPP;
++	}
++	if ((split || zcan_split_fd(sibling)) &&
++	    netif_running(priv->netdevs[other]))
++		return -EBUSY;
++
+ 	ret = open_candev(netdev);
+ 	if (ret)
+ 		return ret;
+ 
+ 	mutex_lock(&priv->cmd_lock);
+ 
++	if (split) {
++		if (priv->ch_started[other]) {
++			ret = zcan_reset_channel(priv, other);
++			if (ret)
++				goto out;
++			priv->ch_started[other] = false;
++		}
++		if (priv->ch_started[ch->channel_idx]) {
++			ret = zcan_reset_channel(priv, ch->channel_idx);
++			if (ret)
++				goto out;
++			priv->ch_started[ch->channel_idx] = false;
++		}
++		ret = zcan_start_sr75_rx(priv, ch->channel_idx);
++		if (ret) {
++			zcan_reset_channel(priv, ch->channel_idx);
++			goto out;
++		}
++		priv->ch_started[ch->channel_idx] = true;
++		goto already_started;
++	}
++
+ 	if (priv->ch_started[ch->channel_idx])
+ 		goto already_started;
+ 
+@@ -1385,7 +1462,7 @@ static int zcan_netdev_open(struct net_device *netdev)
+ 			ch->channel_idx, ret);
+ 		goto out;
+ 	}
+-	if (!priv->ch_started[other])
++	if (!priv->ch_started[other] && !zcan_split_fd(sibling))
+ 		zcan_init_channel(priv, other); /* non-fatal */
+ 
+ 	/* BAUD + START this channel */
+@@ -1425,9 +1502,8 @@ static int zcan_netdev_open(struct net_device *netdev)
+ 	 * running. Use its own configured bitrate (set independently via
+ 	 * its netdev, even if not yet opened) instead of hardcoding
+ 	 * 500000, so we don't clobber a different intended rate. */
+-	if (!priv->ch_started[other]) {
+-		struct zcan_channel *och = netdev_priv(priv->netdevs[other]);
+-		u32 obaud = och->can.bittiming.bitrate ?: 500000;
++	if (!priv->ch_started[other] && !zcan_split_fd(sibling)) {
++		u32 obaud = sibling->can.bittiming.bitrate ?: 500000;
+ 
+ 		zcan_set_baud(priv, other, obaud);
+ 		zcan_start_channel(priv, other);
+@@ -1503,29 +1579,16 @@ static int zcan_set_bittiming(struct net_device *netdev)
+ 	return ret;
+ }
+ 
+-/*
+- * do_set_data_bittiming callback (CAN FD data phase).
+- *
+- * KNOWN LIMITATION: the live capture used to reverse-engineer CAN FD
+- * support only exercised the data phase at the SAME bitrate as arbitration
+- * (see the "CAN FD support" note in the file header) - no register
+- * encoding for a genuinely faster data phase (BRS) has been verified.
+- * Reject anything else here rather than silently ignoring it, so a wrong
+- * dbitrate fails loudly ('ip link set ... fd on') instead of quietly
+- * transmitting at the wrong rate.
+- */
+ static int zcan_set_data_bittiming(struct net_device *netdev)
+ {
+ 	struct zcan_channel *ch = netdev_priv(netdev);
+ 
+-	if (ch->can.fd.data_bittiming.bitrate != ch->can.bittiming.bitrate) {
+-		netdev_err(netdev,
+-			   "dbitrate must equal bitrate (%u != %u) - bit-rate-switched CAN FD is unverified on this device, see zcan_usb.c header\n",
+-			   ch->can.fd.data_bittiming.bitrate,
+-			   ch->can.bittiming.bitrate);
+-		return -EINVAL;
+-	}
+-	return 0;
++	if (ch->can.fd.data_bittiming.bitrate == ch->can.bittiming.bitrate ||
++	    zcan_sr75_bitrates(ch))
++		return 0;
++
++	netdev_err(netdev, "separate bitrates are supported only for 1000000/4000000\n");
++	return -EINVAL;
+ }
+ 
+ static void zcan_set_rx_mode(struct net_device *netdev)
+@@ -1615,10 +1678,10 @@ static int zcan_probe(struct usb_interface *intf,
+ 		ch->can.clock.freq         = 80000000;
+ 		ch->can.bittiming_const    = &zcan_bittiming_const;
+ 		ch->can.do_set_bittiming   = zcan_set_bittiming;
+-		ch->can.ctrlmode_supported = CAN_CTRLMODE_LOOPBACK | CAN_CTRLMODE_FD;
++		ch->can.ctrlmode_supported = CAN_CTRLMODE_LOOPBACK | CAN_CTRLMODE_FD |
++					    CAN_CTRLMODE_LISTENONLY;
+ 
+-		/* CAN FD data phase - see zcan_set_data_bittiming() for the
+-		 * same-rate-only limitation. */
++		/* CAN FD data rates are checked by zcan_set_data_bittiming(). */
+ 		ch->can.fd.data_bittiming_const  = &zcan_bittiming_const;
+ 		ch->can.fd.do_set_data_bittiming = zcan_set_data_bittiming;
+ 
